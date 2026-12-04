@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS media (
   fsize    INTEGER DEFAULT 0,
   md5      TEXT DEFAULT '',
   ok       INTEGER DEFAULT 0,
+  dup_of   TEXT DEFAULT '',
   PRIMARY KEY (board, thread, tim)
 );
 """
@@ -66,6 +67,9 @@ class Store:
         self._db.row_factory = sqlite3.Row
         with self._lock:
             self._db.executescript(SCHEMA)
+            cols = {r["name"] for r in self._db.execute("PRAGMA table_info(media)")}
+            if "dup_of" not in cols:      # ledgers written before v0.1.8
+                self._db.execute("ALTER TABLE media ADD COLUMN dup_of TEXT DEFAULT ''")
             self._db.commit()
 
     def close(self) -> None:
@@ -146,12 +150,13 @@ class Store:
 
     def record_media(self, board: str, no: int, tim: int, *, post: int = 0,
                      saved_as: str = "", fsize: int = 0, md5: str = "",
-                     ok: bool = True) -> None:
+                     ok: bool = True, dup_of: str = "") -> None:
         with self._lock:
             self._db.execute(
                 "INSERT OR REPLACE INTO media"
-                "(board,thread,tim,post,saved_as,fsize,md5,ok) VALUES(?,?,?,?,?,?,?,?)",
-                (board, no, tim, post, saved_as, fsize, md5, int(ok)))
+                "(board,thread,tim,post,saved_as,fsize,md5,ok,dup_of)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (board, no, tim, post, saved_as, fsize, md5, int(ok), dup_of))
             self._db.commit()
 
     def media_saved_names(self, board: str, no: int) -> set[str]:
@@ -159,3 +164,25 @@ class Store:
             rows = self._db.execute(
                 "SELECT saved_as FROM media WHERE board=? AND thread=?", (board, no))
             return {r["saved_as"].lower() for r in rows if r["saved_as"]}
+
+    def media_by_md5(self, md5: str, board: str | None = None,
+                     thread: int | None = None) -> list[dict]:
+        """Saved files whose 4chan md5 matches, optionally within one thread.
+
+        Rows carry the owning thread's folder so callers can build the path.
+        Skipped duplicates (empty saved_as) are never returned: they have no
+        file of their own.
+        """
+        if not md5:
+            return []
+        sql = ("SELECT m.board, m.thread, m.saved_as, m.fsize, t.folder"
+               " FROM media m LEFT JOIN threads t"
+               " ON t.board=m.board AND t.no=m.thread"
+               " WHERE m.md5=? AND m.ok=1 AND m.saved_as!=''")
+        args: list = [md5]
+        if board is not None and thread is not None:
+            sql += " AND m.board=? AND m.thread=?"
+            args += [board, thread]
+        with self._lock:
+            rows = self._db.execute(sql, args).fetchall()
+        return [dict(r) for r in rows]

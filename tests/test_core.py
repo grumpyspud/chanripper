@@ -1,6 +1,9 @@
 """Core tests — no network. Run: python3 -m unittest discover -s tests -v"""
 from __future__ import annotations
 
+import base64
+import hashlib
+import os
 import sys
 import tempfile
 import unittest
@@ -8,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from core import naming, parser, writer                      # noqa: E402
+from core import dedupe, naming, parser, writer                      # noqa: E402
 from core.api import BoardAdapter, ThreadFetch, parse_thread_url  # noqa: E402
 from core.config import Settings, clamp_delay                # noqa: E402
 from core.engine import Engine                               # noqa: E402
@@ -174,17 +177,32 @@ class FakeClient:
 
     def download(self, url, dest, expected_size=None):
         self.downloads.append(url)
-        Path(dest).write_bytes(b"x" * (expected_size or 10))
+        tim = int(url.rsplit("/", 1)[1].split(".")[0])
+        Path(dest).write_bytes(content_bytes(CONTENT.get(tim, tim),
+                                             expected_size or 10))
         return True, ""
 
 
-def post(no, resto=0, tim=None, fname=None, ext=".png", size=1000, com=None):
+CONTENT: dict[int, object] = {}     # tim -> content key (default: the tim)
+
+
+def content_bytes(key, size):
+    seed = f"content-{key}|".encode()
+    return (seed * (size // len(seed) + 1))[:size]
+
+
+def post(no, resto=0, tim=None, fname=None, ext=".png", size=1000, com=None,
+         content=None):
+    """`content` makes posts with different tims carry identical bytes."""
     p = {"no": no, "resto": resto, "time": 1700000000 + no, "name": "Anonymous"}
     if com:
         p["com"] = com
     if tim:
+        CONTENT[tim] = tim if content is None else content
+        digest = hashlib.md5(content_bytes(CONTENT[tim], size)).digest()
         p.update({"tim": tim, "filename": fname or "file", "ext": ext,
-                  "fsize": size, "md5": "AAA=", "w": 10, "h": 10})
+                  "fsize": size, "md5": base64.b64encode(digest).decode(),
+                  "w": 10, "h": 10})
     return p
 
 
@@ -266,6 +284,114 @@ class TestEngineIncremental(unittest.TestCase):
         folder = Path(self.settings.root) / "4chan" / "news" / "1"
         names = sorted(p.name for p in folder.iterdir() if p.suffix == ".png")
         self.assertEqual(names, ["file (222).png", "file.png"])
+
+    # -- duplicate filtering ------------------------------------------------
+    def folder(self, no=1):
+        return Path(self.settings.root) / "4chan" / "news" / str(no)
+
+    def test_same_name_different_content_is_kept(self):
+        posts = [post(1, tim=111, fname="file"), post(2, resto=1, tim=222, fname="file")]
+        engine, client = self.make([(posts, "LM1")])
+        res = engine.add("news/1")
+        self.assertEqual(res.dup_skipped, 0)
+        self.assertEqual(sorted(p.name for p in self.folder().glob("*.png")),
+                         ["file (222).png", "file.png"])
+
+    def test_same_content_same_name_is_discarded(self):
+        posts = [post(1, tim=111, fname="file"),
+                 post(2, resto=1, tim=222, fname="file", content="same")]
+        posts[0] = post(1, tim=111, fname="file", content="same")
+        engine, client = self.make([(posts, "LM1")])
+        res = engine.add("news/1")
+        self.assertEqual((res.new_media, res.dup_skipped), (1, 1))
+        self.assertEqual(len(client.downloads), 1)          # never fetched
+        self.assertEqual([p.name for p in self.folder().glob("*.png")], ["file.png"])
+        self.assertTrue(any("duplicate skipped" in m for m in res.messages))
+
+    def test_same_content_different_name_is_discarded(self):
+        posts = [post(1, tim=111, fname="a", content="same"),
+                 post(2, resto=1, tim=222, fname="b", content="same")]
+        engine, client = self.make([(posts, "LM1")])
+        engine.add("news/1")
+        self.assertEqual([p.name for p in self.folder().glob("*.png")], ["a.png"])
+
+    def test_skipped_duplicate_is_ledgered_and_not_retried(self):
+        first = [post(1, tim=111, fname="a", content="same"),
+                 post(2, resto=1, tim=222, fname="b", content="same")]
+        engine, client = self.make([(first, "LM1"), (first, "LM2")])
+        engine.add("news/1")
+        rows = {r["tim"]: r for r in map(dict, self.store._db.execute(
+            "SELECT * FROM media"))}
+        self.assertEqual(rows[222]["saved_as"], "")
+        self.assertEqual(rows[222]["ok"], 1)
+        self.assertTrue(rows[222]["dup_of"].endswith("a.png"))
+        res = engine.sync("news", 1, force=True)
+        self.assertEqual((res.new_media, res.dup_skipped), (0, 0))
+        self.assertEqual(len(client.downloads), 1)
+
+    def test_setting_off_keeps_every_copy(self):
+        self.settings.skip_duplicates = False
+        posts = [post(1, tim=111, fname="file", content="same"),
+                 post(2, resto=1, tim=222, fname="file", content="same")]
+        engine, client = self.make([(posts, "LM1")])
+        res = engine.add("news/1")
+        self.assertEqual((res.new_media, res.dup_skipped), (2, 0))
+        self.assertEqual(len(list(self.folder().glob("*.png"))), 2)
+
+    def test_scope_thread_ignores_other_threads(self):
+        a = [post(1, tim=111, fname="a", content="same")]
+        engine, client = self.make([(a, "LM1")])
+        engine.add("news/1")
+        engine.client.states = [([post(9, tim=333, fname="a", content="same")], "L")]
+        engine.client.calls = 0
+        res = engine.add("news/9")
+        self.assertEqual((res.new_media, res.dup_skipped), (1, 0))
+
+    def test_scope_all_matches_other_threads(self):
+        self.settings.dup_scope = "all"
+        a = [post(1, tim=111, fname="a", content="same")]
+        engine, client = self.make([(a, "LM1")])
+        engine.add("news/1")
+        engine.client.states = [([post(9, tim=333, fname="zzz", content="same")], "L")]
+        engine.client.calls = 0
+        res = engine.add("news/9")
+        self.assertEqual((res.new_media, res.dup_skipped), (0, 1))
+        self.assertFalse(self.folder(9).joinpath("zzz.png").exists())
+
+    def test_deleted_original_is_not_a_match(self):
+        posts = [post(1, tim=111, fname="a", content="same")]
+        engine, client = self.make([(posts, "LM1")])
+        engine.add("news/1")
+        (self.folder() / "a.png").unlink()
+        self.settings.dup_scope = "all"
+        engine.client.states = [([post(9, tim=333, fname="b", content="same")], "L")]
+        engine.client.calls = 0
+        res = engine.add("news/9")
+        self.assertEqual((res.new_media, res.dup_skipped), (1, 0))
+
+    def test_corrupted_original_is_not_a_match(self):
+        posts = [post(1, tim=111, fname="a", content="same")]
+        engine, client = self.make([(posts, "LM1")])
+        engine.add("news/1")
+        (self.folder() / "a.png").write_bytes(b"y" * 1000)   # same size, other bytes
+        engine.client.states = [(posts + [post(2, resto=1, tim=222, fname="b",
+                                               content="same")], "LM2")]
+        engine.client.calls = 0
+        res = engine.sync("news", 1, force=True)
+        self.assertEqual((res.new_media, res.dup_skipped), (1, 0))
+
+    def test_no_site_md5_falls_back_to_hashing_download(self):
+        first = [post(1, tim=111, fname="a", content="same")]
+        engine, client = self.make([(first, "LM1")])
+        engine.add("news/1")
+        p2 = post(2, resto=1, tim=222, fname="b", content="same")
+        del p2["md5"]
+        engine.client.states = [(first + [p2], "LM2")]
+        engine.client.calls = 0
+        res = engine.sync("news", 1, force=True)
+        self.assertEqual((res.new_media, res.dup_skipped), (0, 1))
+        self.assertEqual([p.name for p in self.folder().glob("*.png")], ["a.png"])
+        self.assertEqual(list(self.folder().glob("*.part")), [])
 
     def test_comment_backfill_on_existing_thread(self):
         posts = [post(1, tim=111, fname="a", com="op text")]
@@ -428,3 +554,69 @@ class TestConfig(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestDedupeScan(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def put(self, rel, data, mtime=None):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        if mtime:
+            os.utime(p, (mtime, mtime))
+        return p
+
+    def test_thread_scope_groups_per_folder_and_keeps_oldest(self):
+        old = self.put("t1/a.png", b"AAAA", 1000)
+        new = self.put("t1/a (2).png", b"AAAA", 2000)
+        self.put("t2/a.png", b"AAAA", 3000)           # other thread: not a dupe
+        self.put("t1/other.png", b"BBBB")
+        self.put("t1/thread.txt", b"AAAA")             # not media
+        groups = dedupe.find_duplicates(self.root, "thread")
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["keep"], old)
+        self.assertEqual(groups[0]["dupes"], [new])
+
+    def test_all_scope_crosses_folders(self):
+        self.put("t1/a.png", b"AAAA", 1000)
+        self.put("t2/b.png", b"AAAA", 2000)
+        groups = dedupe.find_duplicates(self.root, "all")
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["keep"].name, "a.png")
+
+    def test_same_size_different_bytes_not_a_dupe_and_empty_ignored(self):
+        self.put("t/a.png", b"AAAA")
+        self.put("t/b.png", b"AAAB")
+        self.put("t/e1.png", b"")
+        self.put("t/e2.png", b"")
+        self.assertEqual(dedupe.find_duplicates(self.root, "all"), [])
+
+    def test_delete_refuses_keeper_and_unrelated_files(self):
+        keep = self.put("t/a.png", b"AAAA", 1000)
+        dupe = self.put("t/b.png", b"AAAA", 2000)
+        solo = self.put("t/c.png", b"CCCC")
+        deleted, failed = dedupe.delete_duplicates(
+            self.root, "thread", [keep, dupe, solo])
+        self.assertEqual(deleted, [dupe])
+        self.assertEqual(len(failed), 2)
+        self.assertTrue(keep.exists() and solo.exists() and not dupe.exists())
+
+    def test_md5_matches_4chan_encoding(self):
+        p = self.put("x.bin", b"hello")
+        self.assertEqual(dedupe.md5_b64(p), base64.b64encode(
+            hashlib.md5(b"hello").digest()).decode())
+
+
+class TestDupSettings(unittest.TestCase):
+    def test_defaults_and_normalize(self):
+        s = Settings()
+        self.assertTrue(s.skip_duplicates)
+        self.assertEqual(s.dup_scope, "thread")
+        s.dup_scope = "bogus"
+        self.assertEqual(s.normalize().dup_scope, "thread")

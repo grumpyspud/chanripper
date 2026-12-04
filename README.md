@@ -50,7 +50,7 @@ Folder layout (root → site → board → thread):
 ```
 Downloads\4chan\4chan\news\1543881 - air-force-commando-dies-after-falling-from\
     file.png                       <- uploader's filename
-    file (1792348901932343).png    <- second upload also called "file.png"
+    file (1792348901932343).png    <- a different file also called "file.png"
     thread.json
     thread.txt
 ```
@@ -59,8 +59,15 @@ Downloads\4chan\4chan\news\1543881 - air-force-commando-dies-after-falling-from\
 - **Board directory**: optional per-board folder.
 - **Media filename**: the uploader's original name (`file.png`), or 4chan's
   numeric name (`1792348901932343.png`).
-- **Collisions** (uploader mode): the second file gets the 4chan number
-  appended — `file (1792348901932343).png`. A third gets `(… ) (2)`.
+- **Collisions** (uploader mode): a *different* file with the same name gets
+  the 4chan number appended — `file (1792348901932343).png`. A third gets
+  `(… ) (2)`.
+- **Duplicates** (on by default): a file whose content matches one you already
+  have is never saved, whatever it is called. It is recognised by 4chan's MD5
+  before downloading, and the saved copy is re-hashed to confirm. *Settings →
+  Look for duplicates* picks the same thread (default) or all threads.
+  **Find duplicates…** in Settings scans the download folder and lets you
+  delete the extras (the oldest copy is kept) - useful with skipping turned off.
 - All names are sanitized for Windows (illegal characters, reserved device
   names, trailing dots/spaces).
 - A thread's folder is **sticky once created**: changing the naming settings

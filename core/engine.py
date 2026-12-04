@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import naming, writer
+from . import dedupe, naming, writer
 from .api import BoardAdapter, Chan4, Client, parse_thread_url
 from .config import Settings, clamp_delay
 from .store import Store
@@ -19,6 +19,7 @@ class SyncResult:
     status: str = "idle"          # ok | unchanged | dead | error
     new_posts: int = 0
     new_media: int = 0
+    dup_skipped: int = 0
     bytes_downloaded: int = 0
     folder: Path | None = None
     error: str = ""
@@ -35,6 +36,7 @@ class Engine:
         self.adapter = adapter or Chan4()
         self.client = client or Client(self.adapter,
                                        interval=settings.request_interval)
+        self._hashes = dedupe.HashCache()
 
     # -- helpers -------------------------------------------------------------
     def apply_settings(self, settings: Settings) -> None:
@@ -53,6 +55,35 @@ class Engine:
             return lookup(board)
         except Exception:                 # never let a lookup break a sync
             return None
+
+    def _existing_copy(self, board: str, no: int, folder: Path, md5: str,
+                       fsize: int = 0) -> Path | None:
+        """A file already on disk whose content is `md5`, or None.
+
+        The ledger says where a match should be; the file itself is then
+        re-hashed, so a deleted, truncated or replaced file never counts.
+        Scope is this thread, or every thread when dup_scope is "all".
+        """
+        if not md5:
+            return None
+        here = self.settings.dup_scope != "all"
+        for row in self.store.media_by_md5(
+                md5, board if here else None, no if here else None):
+            base = (folder if (row["board"], row["thread"]) == (board, no)
+                    else Path(row["folder"] or ""))
+            if not row["folder"] and base != folder:
+                continue
+            path = base / row["saved_as"]
+            try:
+                if not path.is_file():
+                    continue
+                if fsize and path.stat().st_size != fsize:
+                    continue
+                if self._hashes.md5(path) == md5:
+                    return path
+            except OSError:
+                continue
+        return None
 
     def thread_dir(self, board: str, no: int, subject: str = "",
                    semantic_url: str = "") -> Path:
@@ -130,37 +161,80 @@ class Engine:
         # deterministic; the transfers themselves run in parallel.
         known_media = self.store.known_media(board, no)
         used = self.store.media_saved_names(board, no)
+        skip_dupes = self.settings.skip_duplicates
         pending: list[tuple[dict, int, str]] = []
+        batch: dict[str, str] = {}          # md5 -> name, for this pass
+        skipped: list[tuple[dict, int, str]] = []
         for post in posts:
             tim = post.get("tim")
             if not tim or tim in known_media:
                 continue
+            md5 = post.get("md5") or ""
+            if skip_dupes and md5:
+                twin = batch.get(md5)
+                twin = None if twin is None else str(folder / twin)
+                if twin is None:
+                    found = self._existing_copy(board, no, folder, md5,
+                                                post.get("fsize") or 0)
+                    twin = None if found is None else str(found)
+                if twin is not None:
+                    skipped.append((post, tim, twin))
+                    continue
             fname = naming.media_name(post, self.settings.name_mode, used, folder)
             if not fname:
                 continue
             used.add(fname.lower())
+            if md5:
+                batch[md5] = fname
             pending.append((post, tim, fname))
+
+        for post, tim, twin in skipped:
+            self.store.record_media(
+                board, no, tim, post=post.get("no") or 0, saved_as="",
+                fsize=post.get("fsize") or 0, md5=post.get("md5") or "",
+                ok=True, dup_of=twin)
+            result.dup_skipped += 1
+            result.messages.append(
+                f"duplicate skipped: {post.get('filename') or tim}"
+                f"{post.get('ext') or ''} (same as {Path(twin).name})")
 
         def fetch_one(item):
             post, tim, fname = item
             dest = folder / fname
             if dest.exists() and dest.stat().st_size == (post.get("fsize") or -1):
-                return item, True, ""
+                return item, True, "", ""
             url = self.adapter.media_url(board, tim, post.get("ext", ""))
             ok, err = self.client.download(url, dest, post.get("fsize"))
-            return item, ok, err
+            twin = ""
+            if ok and skip_dupes and not post.get("md5"):
+                # No hash from the site: verify from the bytes we just got.
+                try:
+                    got = self._hashes.md5(dest)
+                    post["md5"] = got
+                    match = self._existing_copy(board, no, folder, got,
+                                                dest.stat().st_size)
+                    if match is not None and match != dest:
+                        dest.unlink()
+                        twin = str(match)
+                except OSError:
+                    pass
+            return item, ok, err, twin
 
         if pending:
             workers = max(1, min(self.settings.media_workers, len(pending)))
             with ThreadPoolExecutor(max_workers=workers,
                                     thread_name_prefix="media") as pool:
-                for (post, tim, fname), ok, err in pool.map(fetch_one, pending):
+                for (post, tim, fname), ok, err, twin in pool.map(fetch_one, pending):
                     self.store.record_media(
                         board, no, tim, post=post.get("no") or 0,
-                        saved_as=fname if ok else "",
+                        saved_as="" if (twin or not ok) else fname,
                         fsize=post.get("fsize") or 0,
-                        md5=post.get("md5") or "", ok=ok)
-                    if ok:
+                        md5=post.get("md5") or "", ok=ok, dup_of=twin)
+                    if twin:
+                        result.dup_skipped += 1
+                        result.messages.append(
+                            f"duplicate skipped: {fname} (same as {Path(twin).name})")
+                    elif ok:
                         result.new_media += 1
                         result.bytes_downloaded += post.get("fsize") or 0
                     else:

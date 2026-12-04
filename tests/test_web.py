@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fastapi.testclient import TestClient                       # noqa: E402
-from test_core import FakeAdapter, FakeClient, post             # noqa: E402
+from test_core import FakeAdapter, FakeClient, content_bytes, post             # noqa: E402
 
 from core.config import Settings                                # noqa: E402
 from core.engine import Engine                                  # noqa: E402
@@ -185,7 +185,37 @@ class WebApiTests(unittest.TestCase):
         self._seed()
         r = self.tc.get("/api/files/raw", params={"path": "4chan/news/1/file.png"})
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.content, b"x" * 1000)
+        self.assertEqual(r.content, content_bytes(111, 1000))
+
+    def test_dedupe_scan_and_apply(self):
+        self._seed()
+        folder = Path(webapp.STATE.settings.root) / "4chan" / "news" / "1"
+        data = (folder / "file.png").read_bytes()
+        (folder / "copy.png").write_bytes(data)
+        os.utime(folder / "copy.png", (9999999999, 9999999999))
+        r = self.tc.post("/api/dedupe/scan")
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["files"], 1)
+        self.assertEqual(body["groups"][0]["keep"], "4chan/news/1/file.png")
+        self.assertEqual(body["groups"][0]["dupes"], ["4chan/news/1/copy.png"])
+        # the kept copy and unrelated paths are refused, the dupe is deleted
+        r = self.tc.post("/api/dedupe/apply", json={"paths": [
+            "4chan/news/1/file.png", "4chan/news/1/copy.png"]})
+        out = r.json()
+        self.assertEqual(out["deleted"], ["4chan/news/1/copy.png"])
+        self.assertEqual(len(out["failed"]), 1)
+        self.assertTrue((folder / "file.png").exists())
+        self.assertFalse((folder / "copy.png").exists())
+        r = self.tc.post("/api/dedupe/apply", json={"paths": ["../../etc/passwd"]})
+        self.assertEqual(r.status_code, 400)
+
+    def test_dup_settings_roundtrip(self):
+        r = self.tc.put("/api/settings", json={"skip_duplicates": False, "dup_scope": "all"})
+        self.assertEqual((r.json()["skip_duplicates"], r.json()["dup_scope"]),
+                         (False, "all"))
+        r = self.tc.put("/api/settings", json={"dup_scope": "nonsense"})
+        self.assertEqual(r.json()["dup_scope"], "thread")
 
     def test_raw_file_traversal_blocked(self):
         r = self.tc.get("/api/files/raw", params={"path": "../../etc/passwd"})

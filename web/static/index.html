@@ -75,6 +75,22 @@
         <option value="relative">Relative (3h ago)</option>
       </select>
     </label>
+    <label class="chk"><input id="s-skip_duplicates" type="checkbox"> Skip duplicate files (same content, any name)</label>
+    <label>Look for duplicates
+      <select id="s-dup_scope">
+        <option value="thread">Within the same thread</option>
+        <option value="all">Across all threads</option>
+      </select>
+    </label>
+    <div class="dupebox">
+      <button id="findDupes" class="mini">Find duplicates…</button>
+      <p class="muted small">Scans the download folder using the setting above. Nothing is deleted until you confirm. The oldest copy in each group is kept.</p>
+      <div id="dupeResult" class="hidden">
+        <p id="dupeSummary" class="small"></p>
+        <div id="dupeList" class="dupelist"></div>
+        <button id="delDupes" class="danger">Delete duplicates</button>
+      </div>
+    </div>
     <label>Default delay between checks (seconds)
       <input id="s-default_delay" type="number" min="2" step="1">
     </label>

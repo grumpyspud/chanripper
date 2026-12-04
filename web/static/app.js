@@ -169,8 +169,9 @@ function connect() {
       applyThread(msg.thread);
       renderRows();
       summary();
-      if (msg.new_posts || msg.new_media) {
-        toast(`/${msg.board}/${msg.no}: +${msg.new_posts} posts, +${msg.new_media} media`);
+      if (msg.new_posts || msg.new_media || msg.dup_skipped) {
+        toast(`/${msg.board}/${msg.no}: +${msg.new_posts} posts, +${msg.new_media} media` +
+              (msg.dup_skipped ? `, ${msg.dup_skipped} duplicate${msg.dup_skipped === 1 ? '' : 's'} skipped` : ''));
       }
       if (msg.status === 'dead') toast(`/${msg.board}/${msg.no} is dead (404)`, true);
     }
@@ -196,7 +197,8 @@ $('add').onclick = async () => {
     renderRows();
     summary();
     $('url').value = '';
-    toast(`saved /${res.board}/${res.no} — +${res.new_posts} posts, +${res.new_media} media`);
+    toast(`saved /${res.board}/${res.no} — +${res.new_posts} posts, +${res.new_media} media` +
+          (res.dup_skipped ? `, ${res.dup_skipped} duplicate(s) skipped` : ''));
   } catch (e) {
     toast('Failed: ' + e.message, true);
   } finally {
@@ -237,7 +239,8 @@ $('rows').addEventListener('click', async (e) => {
     try {
       const res = await api(`/api/threads/${board}/${no}/check`, { method: 'POST' });
       applyThread(res.thread); renderRows();
-      toast(`/${board}/${no}: +${res.new_posts} posts, +${res.new_media} media`);
+      toast(`/${board}/${no}: +${res.new_posts} posts, +${res.new_media} media` +
+          (res.dup_skipped ? `, ${res.dup_skipped} duplicate(s) skipped` : ''));
     } catch (err) { toast('Failed: ' + err.message, true); }
     finally { $('busy').textContent = ''; }
     return;
@@ -306,6 +309,8 @@ function fillSettings() {
   $('s-folder_mode').value = s.folder_mode || 'both';
   $('s-name_mode').value = s.name_mode || 'uploader';
   $('s-date_format').value = s.date_format || 'iso';
+  $('s-skip_duplicates').checked = s.skip_duplicates !== false;
+  $('s-dup_scope').value = s.dup_scope || 'thread';
   $('s-default_delay').value = Math.round(s.default_delay || 10);
   $('s-default_comments').checked = !!s.default_comments;
   $('s-max_workers').value = s.max_workers || 3;
@@ -334,6 +339,8 @@ $('saveSettings').onclick = async () => {
         folder_mode: $('s-folder_mode').value,
         name_mode: $('s-name_mode').value,
         date_format: $('s-date_format').value,
+        skip_duplicates: $('s-skip_duplicates').checked,
+        dup_scope: $('s-dup_scope').value,
         default_delay: Number($('s-default_delay').value),
         default_comments: $('s-default_comments').checked,
         max_workers: Number($('s-max_workers').value),
@@ -343,6 +350,59 @@ $('saveSettings').onclick = async () => {
     });
     fillSettings();
     toast('settings saved');
+  } catch (e) { toast('Failed: ' + e.message, true); }
+};
+
+/* ---------------- duplicate cleanup ---------------- */
+
+let DUPES = null;
+
+$('findDupes').onclick = async () => {
+  const btn = $('findDupes');
+  btn.disabled = true; btn.textContent = 'Scanning…';
+  try {
+    // scan with what is on screen, not only what was last saved
+    STATE.settings = await api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ dup_scope: $('s-dup_scope').value }),
+    });
+    DUPES = await api('/api/dedupe/scan', { method: 'POST' });
+    const box = $('dupeResult');
+    box.classList.remove('hidden');
+    if (!DUPES.files) {
+      $('dupeSummary').textContent = 'No duplicates found.';
+      $('dupeList').innerHTML = '';
+      $('delDupes').classList.add('hidden');
+    } else {
+      $('dupeSummary').textContent =
+        `${DUPES.files} duplicate file${DUPES.files === 1 ? '' : 's'} in ` +
+        `${DUPES.groups.length} group${DUPES.groups.length === 1 ? '' : 's'}, ` +
+        `${human(DUPES.bytes)} reclaimable.`;
+      $('dupeList').innerHTML = DUPES.groups.map(g =>
+        `<div class="g"><span class="keep">keep: ${esc(g.keep)}</span>` +
+        g.dupes.map(d => `<span class="d">delete: ${esc(d)}</span>`).join('') +
+        '</div>').join('');
+      $('delDupes').classList.remove('hidden');
+      $('delDupes').disabled = false;
+    }
+  } catch (e) { toast('Scan failed: ' + e.message, true); }
+  btn.disabled = false; btn.textContent = 'Find duplicates…';
+};
+
+$('delDupes').onclick = async () => {
+  if (!DUPES || !DUPES.files) return;
+  if (!confirm(`Delete ${DUPES.files} duplicate file(s)? ` +
+               'The kept copy of each stays. This cannot be undone.')) return;
+  const paths = DUPES.groups.flatMap(g => g.dupes);
+  try {
+    const res = await api('/api/dedupe/apply', {
+      method: 'POST', body: JSON.stringify({ paths }),
+    });
+    toast(`deleted ${res.deleted.length} duplicate(s), freed ${human(res.bytes)}` +
+          (res.failed.length ? `, ${res.failed.length} failed` : ''),
+          res.failed.length > 0);
+    $('dupeResult').classList.add('hidden');
+    DUPES = null;
   } catch (e) { toast('Failed: ' + e.message, true); }
 };
 

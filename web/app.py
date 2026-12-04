@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from core import __version__
+from core import __version__, dedupe
 from core.api import parse_thread_url
 from core.config import DELAY_FLOOR, DELAY_WARN_BELOW, Settings, clamp_delay
 from core.engine import Engine, SyncResult
@@ -120,6 +120,7 @@ def event_payload(res: SyncResult) -> dict[str, Any]:
         "status": res.status,
         "new_posts": res.new_posts,
         "new_media": res.new_media,
+        "dup_skipped": res.dup_skipped,
         "bytes": res.bytes_downloaded,
         "error": res.error,
         "thread": rec,
@@ -195,12 +196,18 @@ class DeleteFiles(BaseModel):
     paths: list[str] = Field(default_factory=list)
 
 
+class DupeApply(BaseModel):
+    paths: list[str] = Field(default_factory=list)
+
+
 class SettingsPatch(BaseModel):
     root: str | None = None
     board_dir: bool | None = None
     folder_mode: str | None = None
     name_mode: str | None = None
     date_format: str | None = None
+    skip_duplicates: bool | None = None
+    dup_scope: str | None = None
     default_delay: float | None = None
     default_comments: bool | None = None
     max_workers: int | None = None
@@ -433,6 +440,41 @@ async def delete_files(body: DeleteFiles) -> dict:
         deleted.append(rel)
         freed += size
     return {"deleted": deleted, "failed": failed, "bytes": freed}
+
+
+def _rel(p: Path) -> str:
+    return p.resolve().relative_to(Path(STATE.settings.root).resolve()).as_posix()
+
+
+@app.post("/api/dedupe/scan")
+async def dedupe_scan() -> dict:
+    """Find byte-identical files (scope from settings). Read-only."""
+    s = STATE.settings
+    groups = await asyncio.to_thread(dedupe.find_duplicates, s.root, s.dup_scope)
+    out = []
+    reclaim = 0
+    for g in groups:
+        reclaim += g["size"] * len(g["dupes"])
+        out.append({"size": g["size"], "keep": _rel(g["keep"]),
+                    "dupes": [_rel(p) for p in g["dupes"]]})
+    return {"scope": s.dup_scope, "groups": out,
+            "files": sum(len(g["dupes"]) for g in out), "bytes": reclaim}
+
+
+@app.post("/api/dedupe/apply")
+async def dedupe_apply(body: DupeApply) -> dict:
+    """Delete the given duplicates. Each is re-verified against a fresh scan,
+    and the kept copy of a group is never deletable."""
+    if not body.paths:
+        raise HTTPException(status_code=400, detail="no paths given")
+    s = STATE.settings
+    targets = [safe_path(rel) for rel in body.paths]
+    sizes = {t: (t.stat().st_size if t.is_file() else 0) for t in targets}
+    deleted, failed = await asyncio.to_thread(
+        dedupe.delete_duplicates, s.root, s.dup_scope, targets)
+    return {"deleted": [_rel(p) for p in deleted],
+            "failed": [{"path": p.name, "error": e} for p, e in failed],
+            "bytes": sum(sizes.get(p, 0) for p in deleted)}
 
 
 @app.post("/api/files/zip")

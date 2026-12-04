@@ -17,6 +17,7 @@ DELAY_WARN_BELOW = 10.0
 FOLDER_MODES = ("number", "name", "both")
 NAME_MODES = ("uploader", "number")
 DATE_FORMATS = ("iso", "us", "euro", "relative")
+DUP_SCOPES = ("thread", "all")
 
 
 def _home() -> Path:
@@ -61,6 +62,8 @@ class Settings:
     folder_mode: str = "both"          # number | name | both
     name_mode: str = "uploader"        # uploader | number
     date_format: str = "iso"           # iso | us | euro | relative
+    skip_duplicates: bool = True       # discard a download whose content we already have
+    dup_scope: str = "thread"          # thread | all: where to look for that copy
     default_delay: float = DELAY_DEFAULT
     default_comments: bool = False
     wayback_fallback: bool = False
@@ -75,6 +78,9 @@ class Settings:
             self.name_mode = "uploader"
         if self.date_format not in DATE_FORMATS:
             self.date_format = "iso"
+        if self.dup_scope not in DUP_SCOPES:
+            self.dup_scope = "thread"
+        self.skip_duplicates = bool(self.skip_duplicates)
         self.default_delay = clamp_delay(self.default_delay)
         self.max_workers = max(1, min(8, int(self.max_workers or 3)))
         self.media_workers = max(1, min(16, int(self.media_workers or 4)))

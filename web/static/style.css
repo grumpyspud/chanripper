@@ -161,3 +161,10 @@ button.mini:disabled{opacity:.45; cursor:default}
   transition:all .18s; z-index:60; max-width:80vw;
 }
 .toast.on{opacity:1; transform:translateX(-50%)}
+
+.dupebox{display:flex; flex-direction:column; gap:8px; align-items:flex-start}
+.dupelist{max-height:240px; overflow:auto; border:1px solid var(--line); border-radius:6px;
+  padding:6px 8px; font-size:12px; width:100%; box-sizing:border-box}
+.dupelist .g{margin-bottom:8px}
+.dupelist .keep{color:var(--muted)}
+.dupelist .d{display:block; word-break:break-all}
