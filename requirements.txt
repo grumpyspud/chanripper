@@ -1,3 +1,6 @@
 requests>=2.31
 fastapi>=0.110
 uvicorn>=0.27
+# fastapi 0.165 calls opentelemetry-api 1.46 with a signature it no longer has
+# (every request 500s). Hold at 1.45 until fastapi catches up.
+opentelemetry-api<1.46
